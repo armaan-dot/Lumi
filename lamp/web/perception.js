@@ -25,19 +25,28 @@ export class Perception {
   }
 
   /** Attention = head roughly facing the camera AND eyes roughly on it. Symmetric in sign. */
-  static score(res) {
+  static score(res, prev = null) {
     if (!res.faceLandmarks?.length) return { present: false, attn: 0 };
-    // pick the largest face (closest person)
-    let best = 0, area = -1;
-    res.faceLandmarks.forEach((lm, i) => {
+    // Pick the closest (largest) face, but stay with the person already being tracked
+    // unless someone else is clearly closer, so two similar faces don't swap every frame.
+    const faces = res.faceLandmarks.map((lm, i) => {
       const xs = lm.map((p) => p.x), ys = lm.map((p) => p.y);
-      const a = (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys));
-      if (a > area) { area = a; best = i; }
+      return { i, area: (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys)), cx: lm[1].x, cy: lm[1].y };
     });
+    let pick = faces.reduce((a, b) => (b.area > a.area ? b : a));
+    if (prev) {
+      const near = faces.reduce((a, b) => (Math.hypot(b.cx - prev.cx, b.cy - prev.cy) < Math.hypot(a.cx - prev.cx, a.cy - prev.cy) ? b : a));
+      if (Math.hypot(near.cx - prev.cx, near.cy - prev.cy) < 0.15 && pick.area < near.area * 1.3) pick = near;
+    }
+    const best = pick.i, area = pick.area;
     const lm = res.faceLandmarks[best];
-    const m = res.facialTransformationMatrixes?.[best]?.data; // column-major 4x4
+    const m = res.facialTransformationMatrixes?.[best]?.data; // column-major 4x4, may carry scale
     let yaw = 0, pitch = 0;
-    if (m) { yaw = deg(Math.atan2(m[8], m[10])); pitch = deg(Math.asin(Math.max(-1, Math.min(1, -m[9])))); }
+    if (m) {
+      const n = Math.hypot(m[8], m[9], m[10]) || 1; // normalise the head's forward axis before asin
+      yaw = deg(Math.atan2(m[8], m[10]));
+      pitch = deg(Math.asin(Math.max(-1, Math.min(1, -m[9] / n))));
+    }
     const bs = {}; (res.faceBlendshapes?.[best]?.categories || []).forEach((c) => { bs[c.categoryName] = c.score; });
     const h = (((bs.eyeLookOutLeft || 0) - (bs.eyeLookInLeft || 0)) + ((bs.eyeLookInRight || 0) - (bs.eyeLookOutRight || 0))) / 2;
     const v = (((bs.eyeLookUpLeft || 0) + (bs.eyeLookUpRight || 0)) - ((bs.eyeLookDownLeft || 0) + (bs.eyeLookDownRight || 0))) / 2;
@@ -52,12 +61,17 @@ export class Perception {
       if (!this.running) return;
       const now = performance.now();
       let s;
-      if (this.sim) s = { present: this.sim.present, attn: this.sim.attn, cx: this.sim.cx, cy: this.sim.cy, yaw: 0, pitch: 0 };
-      else if (this.video.readyState >= 2 && this.video.currentTime !== this._lastT) {
-        this._lastT = this.video.currentTime;
-        const t0 = performance.now();
-        s = Perception.score(this.landmarker.detectForVideo(this.video, now));
-        this.inferMs = this.inferMs * 0.9 + (performance.now() - t0) * 0.1;
+      try {
+        if (this.sim) s = { present: this.sim.present, attn: this.sim.attn, cx: this.sim.cx, cy: this.sim.cy, yaw: 0, pitch: 0 };
+        else if (this.landmarker && this.video.readyState >= 2 && this.video.currentTime !== this._lastT) {
+          this._lastT = this.video.currentTime;
+          const t0 = performance.now();
+          s = Perception.score(this.landmarker.detectForVideo(this.video, now), this._track);
+          this._track = s.present ? { cx: s.cx, cy: s.cy } : null;
+          this.inferMs = this.inferMs * 0.9 + (performance.now() - t0) * 0.1;
+        }
+      } catch (e) { // one bad frame must not stop perception for the rest of the session
+        if (!this._errLogged) { console.warn('perception frame failed', e); this._errLogged = true; }
       }
       if (s) {
         this.fps = this.fps * 0.9 + (1000 / Math.max(1, now - (this._prev || now - 66))) * 0.1; this._prev = now;

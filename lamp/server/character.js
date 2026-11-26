@@ -5,7 +5,7 @@
 // page echoes back (body.done / say.done / frame), so the brain can sequence
 // multi-modal behaviour without sharing a clock with the browser.
 import { Engagement } from './engagement.js';
-import { validatePlan, EMOTIONS } from './actions.js';
+import { validatePlan, EMOTIONS, clamp01, isNum } from './actions.js';
 
 // Emotion -> expressive "style": the character bible in one table. Motion, light
 // and voice are chosen *together* so every beat reads as one feeling.
@@ -26,6 +26,12 @@ const AMBIENT = {
 };
 const GREETINGS = ['Oh! Hello there.', 'Hi! I was hoping someone would look my way.', 'Hello! You found me.'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAX_QUEUED_TURNS = 2;   // further utterances while busy are dropped (bounds API spend)
+const SPOT_TOLERANCE = 0.06;  // min image-space distance (normalised) counted as "on target"
+// A point the model reports, accepted only if it is a finite image coordinate.
+const pointOf = (p) => (p && isNum(p.x) && isNum(p.y) && p.x > -0.05 && p.x < 1.05 && p.y > -0.05 && p.y < 1.05
+  ? { x: clamp01(p.x), y: clamp01(p.y), r: isNum(p.r) ? Math.min(0.25, Math.max(0, p.r)) : 0 } : null);
+const textOf = (s, max = 300) => (typeof s === 'string' && s.trim() ? s.trim().slice(0, max) : null);
 
 export class Character {
   constructor({ send, llm, memory, log = console.log, now = () => Date.now() }) {
@@ -35,17 +41,25 @@ export class Character {
     this.seq = 0;
     this.busy = false;
     this.queue = Promise.resolve();
+    this.queuedTurns = 0;
+    this.disposed = false;
     this.face = null;            // last face percept
     this.lastTrack = { t: 0, x: 0.5, y: 0.5 };
     this.achieved = null;        // latest aim reported by body
-    this.metrics = { turns: [], engage: [], perception: {} };
+    this.metrics = { turns: [], engage: [], labels: [], perception: {} };
     this.greeted = 0;
     this.convoUntil = 0;
     this.timer = setInterval(() => this._tick(), 200);
     this._applyAmbient();
   }
 
-  dispose() { clearInterval(this.timer); }
+  /** Page went away: stop the tick and release every await so in-flight turns end now. */
+  dispose() {
+    this.disposed = true;
+    clearInterval(this.timer);
+    for (const f of this.pending.values()) f({ timeout: true });
+    this.pending.clear();
+  }
 
   // ------------------------------------------------------------ plumbing
   id(p) { return `${p}${++this.seq}`; }
@@ -54,6 +68,7 @@ export class Character {
     const id = this.id(msg.type.split('.')[0][0]);
     this.send({ ...msg, id });
     if (!wait) return Promise.resolve(null);
+    if (this.disposed) return Promise.resolve({ timeout: true });
     return new Promise((resolve) => {
       const to = setTimeout(() => { this.pending.delete(id); resolve({ timeout: true }); }, timeout);
       this.pending.set(id, (m) => { clearTimeout(to); resolve(m); });
@@ -64,18 +79,36 @@ export class Character {
       case 'hello': this.log('page connected'); this._applyAmbient(); break;
       case 'percept.face': this._onFace(m); break;
       case 'percept.speech': this._onSpeech(m); break;
-      case 'ui.text': this._enqueue(() => this._turn(m.text, 'text')); break;
+      case 'ui.text': { const t = textOf(m.text, 500); if (t) this._enqueueTurn(t, 'text'); break; }
+      case 'label': this.metrics.labels.push({ t: this.now(), v: m.v === 1 ? 1 : 0 }); break;
       case 'body.state': this.achieved = m.aim; this.metrics.perception.bodyJoints = m.joints; break;
       case 'perf': this.metrics.perception = { ...this.metrics.perception, ...m.data }; break;
       case 'say.started': { const t = this.turnT0; if (t && !this.turnFirstVoice) { this.turnFirstVoice = this.now(); } this._resolve(m); break; }
       case 'body.done': if (m.aim) this.achieved = m.aim; this._resolve(m); break;
       case 'say.done': case 'frame': this._resolve(m); break;
-      case 'ui.reset': this.mem.reset(); this.log('memory reset'); break;
+      case 'ui.reset': this.mem.reset(); this.log('memory reset'); this.send({ type: 'ui.memory', objects: [] }); break;
       default: break;
     }
   }
   _resolve(m) { const f = this.pending.get(m.id); if (f && m.type !== 'say.started') { this.pending.delete(m.id); f(m); } }
-  _enqueue(fn) { this.queue = this.queue.then(fn).catch((e) => this.log('turn error', e)); return this.queue; }
+  _enqueue(fn) { this.queue = this.queue.then(() => (this.disposed ? null : fn())).catch((e) => this.log('turn error', e)); return this.queue; }
+  _enqueueTurn(text, source) {
+    if (this.queuedTurns >= MAX_QUEUED_TURNS) {
+      this.send({ type: 'ui.event', text: 'still busy with earlier requests - ignored: ' + text.slice(0, 60) });
+      return;
+    }
+    this.queuedTurns++;
+    this._enqueue(() => this._turn(text, source)).finally(() => { this.queuedTurns--; });
+  }
+  // Engagement beats run on the same serial queue as turns, so one can be dequeued
+  // long after it fired (e.g. behind a 20 s goal). Each event remembers the state it
+  // produced and is dropped if the person has since moved on, so the lamp never
+  // greets someone who already left or droops at someone who came back.
+  _enqueueEngagement(e) {
+    const ev = { ...e, state: this.eng.state, t: this.now() };
+    this.metrics.engage.push({ t: ev.t, type: e.type, fresh: e.fresh });
+    this._enqueue(() => this._onEngagement(ev));
+  }
 
   // ------------------------------------------------------- low-level acts
   light(l) { this.send({ type: 'light', ...l }); }
@@ -84,7 +117,9 @@ export class Character {
   gesture(name, wait = false) { return this.cmd({ type: 'body.gesture', name }, { wait }); }
   posture(name, dur = 1.0) { return this.cmd({ type: 'body.posture', name, dur }); }
   caption(who, text) { this.send({ type: 'ui.caption', who, text }); }
-  async say(text, emotion = 'calm') {
+  async say(raw, emotion = 'calm') {
+    const text = textOf(raw);
+    if (!text) return null;
     const st = STYLE[emotion] || STYLE.calm;
     this.caption('lumi', text);
     this.mem.remember('lumi', text);
@@ -115,7 +150,7 @@ export class Character {
     const t = this.now();
     this.metrics.perception = { ...this.metrics.perception, fps: m.fps, inferMs: m.inferMs, attn: m.attn };
     const events = this.eng.update(m);
-    for (const e of events) this._enqueue(() => this._onEngagement(e));
+    for (const e of events) this._enqueueEngagement(e);
     // Track the person with the head when not mid-behaviour. Deadband + rate limit
     // so the head doesn't jitter with landmark noise.
     if (!this.busy && this.eng.state !== 'ABSENT' && m.present) {
@@ -130,17 +165,16 @@ export class Character {
   }
   _tick() {
     const evs = this.eng.tick();
-    for (const e of evs) this._enqueue(() => this._onEngagement(e));
+    this.eng.inConversation = this.now() < this.convoUntil;
+    for (const e of evs) this._enqueueEngagement(e);
     this.send({ type: 'ui.state', state: this.eng.state, attn: +this.eng.attn.toFixed(2), busy: this.busy, llm: this.llm.mock ? 'MOCK' : 'cloud' });
   }
 
   // ------------------------------------------------------ engagement beats
   async _onEngagement(e) {
+    if (e.state !== this.eng.state) { this.log('engagement event expired:', e.type, '->', this.eng.state); return; }
     this.log('engagement:', e.type, e.fresh ?? '');
-    this.metrics.engage.push({ t: this.now(), ...e });
-    this.eng.inConversation = this.now() < this.convoUntil;
     this.send({ type: 'ui.event', text: `engagement: ${e.type}` });
-    if (this.busy) { return; }
     switch (e.type) {
       case 'aware': // someone appeared: wake up softly, notice them, no sound/voice yet
         this._applyAmbient();
@@ -194,12 +228,11 @@ export class Character {
     if (!m.final || !m.text?.trim()) return;
     if (!this.eng.engaged) { this.log('speech ignored (not engaged):', m.text); this.send({ type: 'ui.event', text: 'heard speech but not engaged - ignored' }); return; }
     this.metrics.speechFinalAt = this.now();
-    this._enqueue(() => this._turn(m.text.trim(), 'speech'));
+    this._enqueueTurn(m.text.trim().slice(0, 500), 'speech');
   }
 
   async _turn(text, source) {
-    if (this.busy) return;
-    this.busy = true;
+    this.busy = true; // suppresses person-tracking while the turn choreographs the head
     this.turnT0 = source === 'speech' ? (this.metrics.speechFinalAt || this.now()) : this.now();
     this.turnFirstVoice = null;
     const rec = { text, t0: this.turnT0, source };
@@ -247,14 +280,14 @@ export class Character {
       this.aimImage(c.x, c.y, 0.8);
       this.gesture('point');
     } else this.gesture(st.gesture);
-    await this.say(r.say, emo);
+    await this.say(textOf(r.say) || "Hmm, I'm not sure what to say to that.", emo);
   }
 
   // ------------------------------------------------------- scene memory
   async _observe(r, utterance, rec) {
     this.gesture('lean_in');
     this.music('think', 'play');
-    const ack = this.say(r.say || 'Let me look.', 'curious');
+    const ack = this.say(textOf(r.say) || 'Let me look.', 'curious');
     let jpeg;
     try { jpeg = await this.capture(); } catch (e) { await ack; this.music('think', 'stop'); await this.say("My camera isn't giving me a picture.", 'sad'); return; }
     const t = this.now();
@@ -275,16 +308,24 @@ export class Character {
     this.light({ color: 'amber', intensity: 1, pattern: 'flash' });
     this.gesture('nod');
     await sleep(250);
-    await this.say(v.spoken || (merged.length ? `I see a ${merged[0].record.color} ${merged[0].record.label}.` : "I don't see anything interesting."), 'happy');
+    await this.say(textOf(v.spoken) || (merged.length ? `I see a ${merged[0].record.color} ${merged[0].record.label}.` : "I don't see anything interesting."), 'happy');
   }
 
+
   // ---------------------------------------------------- goal-directed action
-  // look -> plan -> act -> look again -> verify/correct (max 2 corrections).
+  // look -> plan -> act -> look again -> verify/correct (at most 2 corrections).
+  // The verifier is asked where the target is NOW, judged from the object itself;
+  // the brain then checks the achieved light spot against that point numerically.
+  // "Done" needs both the model's judgement and the geometric check, so a model
+  // that is fooled by the drawn ring alone cannot end the loop early.
   async _goal(r, goal, rec) {
+    const wasEngaged = this.eng.engaged;
+    const personLeft = () => wasEngaged && !this.eng.engaged;
     this.music('think', 'play');
-    const ack = this.say(r.say || 'On it.', 'curious');
+    const ack = this.say(textOf(r.say) || 'On it.', 'curious');
     try {
-      let jpeg = await this.capture();
+      let jpeg;
+      try { jpeg = await this.capture(); } catch { await ack; await this.say("My camera isn't giving me a picture.", 'sad'); return; }
       let plan;
       const t = this.now();
       try { plan = await this.llm.plan({ goal, jpeg, memory: this.mem.summary() }); }
@@ -292,7 +333,8 @@ export class Character {
       rec.planMs = this.now() - t;
       await ack;
       this.music('think', 'stop');
-      if (!plan || plan.target?.found === false) {
+      let target = pointOf(plan?.target);
+      if (!plan || plan.target?.found === false || !target) {
         const { steps } = validatePlan(plan?.steps);
         const line = steps.find((s) => s.action === 'say')?.text || "I can't see that from here.";
         this.sfx('chirp_down'); this.gesture('tilt');
@@ -301,42 +343,61 @@ export class Character {
       }
       const { steps, rejected } = validatePlan(plan.steps);
       if (rejected.length) this.log('plan rejected parts:', rejected.join('; '));
-      this.send({ type: 'ui.plan', goal, target: plan.target, success: plan.success, steps, rejected });
-      let target = plan.target && Number.isFinite(plan.target.x) ? { x: plan.target.x, y: plan.target.y } : null;
-      await this._execute(steps);
+      const success = textOf(plan.success, 200) || 'the light spot lies on the target';
+      this.send({ type: 'ui.plan', goal, target: { label: textOf(plan.target.label, 40), ...target }, success, steps, rejected });
+      const ran = await this._execute(steps, personLeft);
+      if (ran !== true) {
+        rec.aborted = ran;
+        if (ran === 'body timeout') await this.say('My body stopped answering.', 'sad');
+        return;
+      }
 
       for (let attempt = 0; attempt < 3; attempt++) {
+        if (personLeft()) { rec.aborted = 'person left'; return; }
         await sleep(350);
-        const reticle = this.achieved && Number.isFinite(this.achieved.x) ? this.achieved : null;
-        jpeg = await this.capture(reticle);                       // look again, with the light spot drawn in
+        const spot = pointOf(this.achieved);
+        try { jpeg = await this.capture(spot); }             // look again, with the light spot drawn in
+        catch { await this.say("My camera isn't giving me a picture, so I can't check.", 'sad'); return; }
         const tv = this.now();
-        const v = await this.llm.verify({ goal, success: plan.success, jpeg, target });
+        let v;
+        try { v = await this.llm.verify({ goal, success, jpeg, target }); }
+        catch (e) { this.log('verify failed', e.message); v = null; }
         rec.verifyMs = (rec.verifyMs || 0) + (this.now() - tv);
-        this.send({ type: 'ui.event', text: `verify #${attempt + 1}: done=${v.done} - ${v.reason}` });
-        if (v.done) {
+        if (!v) { await this.say("I can't tell if I got it. Let's call that a maybe.", 'sad'); return; }
+        const seen = pointOf(v.target);
+        const miss = seen && spot ? Math.hypot(spot.x - seen.x, spot.y - seen.y) : null;
+        const onTarget = miss !== null && miss <= Math.max(SPOT_TOLERANCE, seen.r);
+        const done = v.done === true && v.spot_on_target !== false && (miss === null || onTarget);
+        rec.verify = [...(rec.verify || []), { done, modelDone: v.done === true, miss: miss === null ? null : +miss.toFixed(3) }];
+        this.send({ type: 'ui.event', text: `verify #${attempt + 1}: done=${done} (model ${v.done === true}, miss ${miss === null ? '?' : miss.toFixed(3)}) ${textOf(v.reason, 80) || ''}` });
+        if (done) {
           this.sfx('found'); this.music('celebrate', 'play'); this.gesture('wiggle');
           this.light({ color: 'amber', intensity: 1, pattern: 'pulse' });
-          await this.say(v.spoken || 'Got it.', 'happy');
+          await this.say(textOf(v.spoken, 120) || 'Got it.', 'happy');
           return;
         }
-        if (!v.target_visible || !v.target || attempt === 2) {
+        if (v.target_visible === false || !seen || attempt === 2) {
           this.sfx('chirp_down'); this.gesture('droop');
           await this.say(v.target_visible === false ? "I lost sight of it, so I can't finish that." : "I couldn't quite get the light there.", 'sad');
           return;
         }
-        target = { x: v.target.x, y: v.target.y };                // closed-loop correction from fresh evidence
+        target = seen;                                        // closed-loop correction from fresh evidence
         const res = await this.aimImage(target.x, target.y, 0.7);
-        if (res && res.reachable === false) { await this.say("That's past what my neck can turn.", 'sad'); return; }
+        if (res?.timeout) { await this.say('My body stopped answering.', 'sad'); return; }
+        if (res?.reachable === false) { await this.say("That's past what my neck can turn.", 'sad'); return; }
       }
     } finally { this.music('think', 'stop'); }
   }
 
-  async _execute(steps) {
+  /** Run validated steps in order. Returns true, or the reason it stopped early. */
+  async _execute(steps, abort = () => false) {
     for (const s of steps) {
+      if (abort()) return 'person left';
       switch (s.action) {
         case 'aim': {
           const r = await this.aimImage(s.x, s.y, 1.0);
-          if (r && r.reachable === false) this.send({ type: 'ui.event', text: `aim not fully reachable (err ${(r.err * 57.3).toFixed(1)}°)` });
+          if (r?.timeout) return 'body timeout';
+          if (r?.reachable === false) this.send({ type: 'ui.event', text: `aim not fully reachable (err ${(r.err * 57.3).toFixed(1)}°)` });
           break;
         }
         case 'light': this.light(s); break;
@@ -346,5 +407,6 @@ export class Character {
         case 'hold': await sleep(s.ms); break;
       }
     }
+    return true;
   }
 }

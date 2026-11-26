@@ -51,7 +51,7 @@ export class Engagement {
     const t = this.now();
     this.lastSample = t;
     const present = !!sample.present;
-    const raw = present ? sample.attn : 0;
+    const raw = present && Number.isFinite(sample.attn) ? Math.min(1, Math.max(0, sample.attn)) : 0; // NaN must never enter the EMA
     this.attn = this.attn + this.o.alpha * (raw - this.attn);
     this.present = present;
     return this.tick(t);

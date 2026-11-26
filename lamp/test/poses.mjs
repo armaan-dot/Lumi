@@ -1,8 +1,9 @@
-import puppeteer from 'puppeteer-core'; import fs from 'node:fs';
-const exe = process.env.BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+import puppeteer from 'puppeteer-core'; import { findBrowser } from './browser.mjs'; import fs from 'node:fs';
+const exe = findBrowser();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 fs.mkdirSync('test/out', { recursive: true });
-const b = await puppeteer.launch({ executablePath: exe, headless: 'new', args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--window-size=1000,700'] });
+// Needs a running brain: npm start (any LLM mode).
+const b = await puppeteer.launch({ executablePath: exe, headless: true, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--window-size=1000,700'] });
 const p = await b.newPage(); await p.setViewport({ width: 1000, height: 700 });
 p.on('pageerror', (e) => console.log('PAGEERROR', e.message));
 await p.goto('http://127.0.0.1:8765/?autostart=1&sim=1'); await sleep(5000);

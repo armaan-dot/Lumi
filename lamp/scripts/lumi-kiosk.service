@@ -1,0 +1,17 @@
+# Template: scripts/install.sh fills @BROWSER@. Enabled only with `install.sh --kiosk`.
+# Opens the body/senses page full-screen once the desktop session is up.
+# --use-fake-ui-for-media-stream auto-grants camera+mic to this page only: acceptable on a
+# dedicated appliance, and the reason this unit is opt-in.
+[Unit]
+Description=Lumi body and senses (kiosk browser)
+After=graphical-session.target lumi.service
+Wants=lumi.service
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=@BROWSER@ --kiosk --app=http://127.0.0.1:8765/?autostart=1 --user-data-dir=%h/.local/share/lumi/browser --no-first-run --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

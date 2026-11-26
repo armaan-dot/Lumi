@@ -5,6 +5,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9 ]/g, '').trim();
+// Vision output is untrusted: strings are capped, boxes must be four finite numbers inside the frame.
+const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+function boxOf(b) {
+  if (!Array.isArray(b) || b.length !== 4) return null;
+  const n = b.map(Number);
+  if (!n.every(Number.isFinite)) return null;
+  const [x, y, w, h] = n.map((v) => Math.min(1, Math.max(0, v)));
+  return w > 0 && h > 0 ? [x, y, Math.min(w, 1 - x), Math.min(h, 1 - y)] : null;
+}
 
 export class Memory {
   constructor(file) {
@@ -16,17 +25,25 @@ export class Memory {
   }
   _load() {
     if (!this.file) return;
+    let raw;
+    try { raw = fs.readFileSync(this.file, 'utf8'); } catch { return; } // first run
     try {
-      const d = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.objects = d.objects || {};
-      this.seq = d.seq || 0;
-    } catch { /* first run */ }
+      const d = JSON.parse(raw);
+      this.objects = d.objects && typeof d.objects === 'object' ? d.objects : {};
+      this.seq = Number.isInteger(d.seq) ? d.seq : 0;
+    } catch (e) {
+      // Keep the unreadable file for inspection instead of silently overwriting it.
+      console.warn('memory file unreadable, starting empty:', e.message);
+      try { fs.renameSync(this.file, `${this.file}.corrupt-${Date.now()}`); } catch { /* ignore */ }
+    }
   }
   save() {
     if (!this.file) return;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify({ objects: this.objects, seq: this.seq }, null, 2));
+      // write-then-rename: a crash mid-write leaves the previous file intact
+      fs.writeFileSync(this.file + '.tmp', JSON.stringify({ objects: this.objects, seq: this.seq }, null, 2));
+      fs.renameSync(this.file + '.tmp', this.file);
     } catch (e) { console.warn('memory save failed', e.message); }
   }
   reset() { this.objects = {}; this.turns = []; this.seq = 0; this.save(); }
@@ -35,8 +52,8 @@ export class Memory {
   observe(objs, t = Date.now()) {
     const out = [];
     const seen = new Set();
-    for (const o of objs) {
-      if (!o || !o.label) continue;
+    for (const o of Array.isArray(objs) ? objs.slice(0, 8) : []) {
+      if (!o || !str(o.label, 40)) continue;
       const key = norm(o.label) + '|' + norm(o.color);
       seen.add(key);
       let rec = Object.values(this.objects).find((r) => r.key === key);
@@ -45,10 +62,10 @@ export class Memory {
         rec = { id: 'o' + ++this.seq, key, firstSeen: t, sightings: 0 };
         this.objects[rec.id] = rec;
       }
-      const box = Array.isArray(o.box) && o.box.length === 4 ? o.box.map(Number) : null;
+      const box = boxOf(o.box);
       Object.assign(rec, {
-        label: o.label, color: o.color || '', material: o.material || '',
-        description: o.description || '', text: o.text || '',
+        label: str(o.label, 40), color: str(o.color, 30), material: str(o.material, 30),
+        description: str(o.description, 200), text: str(o.text, 120),
         heldByPerson: !!o.held_by_person, lastSeen: t, present: true,
       });
       if (box) { rec.box = box; rec.center = { x: box[0] + box[2] / 2, y: box[1] + box[3] / 2 }; }
@@ -62,7 +79,7 @@ export class Memory {
   }
 
   where(c) {
-    if (!c) return 'unknown position';
+    if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.y)) return 'unknown position';
     const h = c.x < 0.34 ? 'left' : c.x > 0.66 ? 'right' : 'centre';
     const v = c.y < 0.34 ? 'upper' : c.y > 0.66 ? 'lower' : 'middle';
     return `${v}-${h} of my camera view (x=${c.x.toFixed(2)}, y=${c.y.toFixed(2)})`;

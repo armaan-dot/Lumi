@@ -8,11 +8,16 @@ export class AudioIO {
   constructor(emit) {
     this.emit = emit;           // (msg) => send to brain
     this.ctx = null; this.wantListen = false; this.speaking = false;
-    this.musicStop = null; this.rec = null; this.onBoundary = () => {};
+    this.musicStop = null; this.rec = null; this.onBoundary = () => {}; this.onSttFatal = () => {};
   }
 
   start() {
     this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    // Browsers start an AudioContext suspended unless created inside a user gesture
+    // (e.g. ?autostart=1). Resume now, and again on the first click/key if still blocked.
+    const resume = () => { if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {}); };
+    resume();
+    for (const ev of ['pointerdown', 'keydown']) addEventListener(ev, resume, { passive: true });
     this.master = this.ctx.createGain(); this.master.gain.value = 0.9; this.master.connect(this.ctx.destination);
     this.musicBus = this.ctx.createGain(); this.musicBus.gain.value = 0.5; this.musicBus.connect(this.master);
     this.sfxBus = this.ctx.createGain(); this.sfxBus.gain.value = 0.7; this.sfxBus.connect(this.master);
@@ -67,24 +72,37 @@ export class AudioIO {
 
   // -------------------------------------------------------------------- TTS
   _pickVoice() {
-    const vs = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en'));
-    const pref = ['Google US English', 'Samantha', 'Microsoft Aria', 'Microsoft Zira', 'Jenny', 'Karen', 'Female'];
+    // On-device voices first: they start faster and send no text to a vendor.
+    const vs = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en'))
+      .sort((a, b) => Number(b.localService) - Number(a.localService));
+    const pref = ['Samantha', 'Microsoft Aria', 'Microsoft Zira', 'Jenny', 'Karen', 'Female', 'Google US English'];
     for (const p of pref) { const v = vs.find((x) => x.name.includes(p)); if (v) return v; }
     return vs[0] || null;
   }
   say(id, text, voice = {}) {
     return new Promise((resolve) => {
       let started = false, done = false;
-      const finish = () => { if (done) return; done = true; this.speaking = false; this._duck(false); this.emit({ type: 'say.done', id }); setTimeout(() => this._resumeListen(), 350); resolve(); };
-      const begin = () => { if (started) return; started = true; this.speaking = true; this._duck(true); this._pauseListen(); this.emit({ type: 'say.started', id }); };
       const u = new SpeechSynthesisUtterance(text);
+      const current = () => this._u === u; // a cancelled older utterance must not touch the mic or ducking
+      const finish = () => {
+        if (done) return; done = true;
+        if (current()) { this.speaking = false; this._duck(false); setTimeout(() => this._resumeListen(), 350); }
+        this.emit({ type: 'say.done', id }); resolve();
+      };
+      const begin = () => {
+        if (started) return; started = true;
+        if (current()) { this.speaking = true; this._duck(true); this._pauseListen(); }
+        this.emit({ type: 'say.started', id });
+        // Linux synths can stall mid-utterance without ever firing onend: cap the duration.
+        setTimeout(finish, 4000 + text.length * 120);
+      };
       const v = this._pickVoice(); if (v) u.voice = v;
       u.rate = voice.rate ?? 1; u.pitch = voice.pitch ?? 1.2; u.volume = 1;
       u.onstart = begin; u.onend = finish; u.onerror = () => { begin(); finish(); };
       u.onboundary = () => this.onBoundary();
-      this._u = u; // keep a strong ref (Chrome GC bug)
+      this._u = u; // also keeps a strong ref (Chrome GC bug)
       speechSynthesis.cancel(); speechSynthesis.speak(u);
-      // Fallback for platforms with no working synth voice: simulate timing so the loop never stalls.
+      // No working synth voice at all: simulate timing so the conversation loop never stalls.
       setTimeout(() => { if (!started) { begin(); setTimeout(finish, Math.min(8000, text.length * 65)); } }, 2500);
     });
   }
@@ -101,12 +119,20 @@ export class AudioIO {
         this.emit({ type: 'percept.speech', text: res[0].transcript.trim(), final: res.isFinal, conf: res[0].confidence });
       }
     };
-    r.onend = () => { this.recActive = false; if (this.wantListen && !this.speaking) setTimeout(() => this._startRec(), 200); };
-    r.onerror = (e) => { this.emit({ type: 'perf', data: { sttError: e.error } }); };
+    r.onend = () => { this.recActive = false; if (this.sttAvailable && this.wantListen && !this.speaking) setTimeout(() => this._startRec(), 200); };
+    r.onerror = (e) => {
+      this.emit({ type: 'perf', data: { sttError: e.error } });
+      // These do not recover by retrying; stop instead of restarting every 200 ms forever.
+      if (['not-allowed', 'service-not-allowed', 'network', 'audio-capture', 'language-not-supported'].includes(e.error)) {
+        this.sttAvailable = false; this.onSttFatal(e.error);
+      }
+    };
     this.rec = r;
   }
-  _startRec() { if (!this.rec || this.recActive) return; try { this.rec.start(); this.recActive = true; } catch { /* already started */ } }
+  _startRec() { if (!this.rec || !this.sttAvailable || this.recActive) return; try { this.rec.start(); this.recActive = true; } catch { /* already started */ } }
   listen(on) { this.wantListen = on; if (on && !this.speaking) this._startRec(); if (!on && this.rec && this.recActive) { try { this.rec.stop(); } catch {} } }
   _pauseListen() { if (this.rec && this.recActive) { try { this.rec.abort(); } catch {} this.recActive = false; } }
   _resumeListen() { if (this.wantListen && !this.speaking) this._startRec(); }
+  /** Brain connection lost: go quiet and close the mic until told otherwise. */
+  quiet() { this._stopMusic(); this.listen(false); speechSynthesis.cancel(); }
 }

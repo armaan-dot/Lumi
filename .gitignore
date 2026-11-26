@@ -1,0 +1,4 @@
+# supplied archive (contents are in supplied/) and OS clutter
+starter_pack.zip
+.DS_Store
+__MACOSX/

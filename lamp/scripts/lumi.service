@@ -1,12 +1,22 @@
+# Template: scripts/install.sh fills @APP_DIR@ and @NODE@ and installs it as a user unit.
 [Unit]
 Description=Lumi lamp character brain
-After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
-WorkingDirectory=%h/lamp
-EnvironmentFile=%h/lamp/.env
-ExecStart=/usr/bin/node server/index.js
+WorkingDirectory=@APP_DIR@
+# Leading '-': a missing .env is fine (MOCK mode), not a start failure.
+EnvironmentFile=-@APP_DIR@/.env
+ExecStart=@NODE@ server/index.js
 Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+# Budget on the 4-core / 8 GB target: the brain idles near 50 MB and does no heavy compute,
+# so a runaway (leak, loop) is capped well before it can starve the browser's face tracking.
+MemoryMax=512M
+CPUQuota=100%
+Nice=5
 
 [Install]
 WantedBy=default.target

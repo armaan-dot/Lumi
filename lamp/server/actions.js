@@ -14,8 +14,8 @@ export const PALETTE = {
 export const EMOTIONS = ['happy', 'curious', 'thinking', 'surprised', 'calm', 'sad'];
 export const MAX_STEPS = 8;
 
-const clamp01 = (v) => Math.min(1, Math.max(0, Number(v)));
-const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+export const clamp01 = (v) => Math.min(1, Math.max(0, Number(v)));
+export const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 
 export function colorOf(c) {
   if (!c) return PALETTE.warm;
